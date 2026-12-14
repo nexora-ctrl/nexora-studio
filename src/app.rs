@@ -231,6 +231,7 @@ pub struct NexoraApp {
 impl NexoraApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         crate::ui::icons::install_tabler_icons(&cc.egui_ctx);
+        crate::platform::apply_native_window_icon();
         crate::virtual_camera::ensure_nexora_virtual_cam_registered();
         let mut settings = AppSettings::load_or_default();
         apply_studio_theme(&cc.egui_ctx, settings.theme);
@@ -2176,6 +2177,7 @@ impl eframe::App for NexoraApp {
         if !self.initial_maximized_applied {
             self.initial_maximized_applied = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            crate::platform::apply_native_window_icon();
         }
 
         // Automatically check for updates on startup if internet is available

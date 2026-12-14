@@ -152,7 +152,7 @@ pub fn check_for_updates_async(state: Arc<Mutex<UpdaterState>>, ctx: egui::Conte
                                     tag_name: format!("v{}", ver),
                                     name: Some(format!("NEXORA Studio v{}", ver)),
                                     html_url: format!("https://github.com/{}/tree/main", GITHUB_REPO),
-                                    body: Some("Update detected directly from GitHub repository main branch.".to_string()),
+                                    body: Some("New software update is ready to install.".to_string()),
                                     assets: Vec::new(),
                                 });
                                 break;
@@ -199,7 +199,7 @@ pub fn check_for_updates_async(state: Arc<Mutex<UpdaterState>>, ctx: egui::Conte
             }
             None => {
                 st.status = UpdateStatus::Failed {
-                    error: "Unable to reach GitHub server. Please check your internet connection or try again later.".to_string(),
+                    error: "Unable to reach the update server. Please check your internet connection and try again.".to_string(),
                 };
             }
         }

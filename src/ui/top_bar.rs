@@ -90,7 +90,7 @@ pub fn render_top_bar(ctx: &egui::Context, app: &mut NexoraApp) {
                     ui.label(job);
                 }
                 ui.label(
-                    RichText::new("v0.10")
+                    RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
                         .size(10.8)
                         .color(p.text_muted),
                 );

@@ -1555,3 +1555,85 @@ pub fn target_os_summary() -> &'static str {
     }
 }
 
+/// Applies the embedded Win32 `.ico` resource (ID 1) directly to all top-level windows
+/// owned by the current process (`WM_SETICON` + `SetClassLongPtrW` for both `ICON_BIG`
+/// and `ICON_SMALL`) so the Windows taskbar and Alt-Tab switcher always display the crisp
+/// NEXORA Studio icon.
+pub fn apply_native_window_icon() {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use core::ffi::c_void;
+
+        const IMAGE_ICON: u32 = 1;
+        const LR_DEFAULTCOLOR: u32 = 0x0000;
+        const LR_SHARED: u32 = 0x8000;
+        const WM_SETICON: u32 = 0x0080;
+        const ICON_SMALL: usize = 0;
+        const ICON_BIG: usize = 1;
+        const GCLP_HICON: i32 = -14;
+        const GCLP_HICONSM: i32 = -34;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+            fn GetCurrentProcessId() -> u32;
+        }
+        #[link(name = "user32")]
+        extern "system" {
+            fn LoadImageW(
+                h_inst: *mut c_void,
+                name: *const u16,
+                type_: u32,
+                cx: i32,
+                cy: i32,
+                fu_load: u32,
+            ) -> *mut c_void;
+            fn SendMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+            fn SetClassLongPtrW(hwnd: *mut c_void, index: i32, new_long: isize) -> isize;
+            fn EnumWindows(
+                lp_enum_func: unsafe extern "system" fn(*mut c_void, isize) -> i32,
+                l_param: isize,
+            ) -> i32;
+            fn GetWindowThreadProcessId(hwnd: *mut c_void, lpdw_process_id: *mut u32) -> u32;
+        }
+
+        struct IconHandles {
+            pid: u32,
+            big: isize,
+            small: isize,
+        }
+
+        unsafe extern "system" fn enum_proc(hwnd: *mut c_void, lparam: isize) -> i32 {
+            let data = &*(lparam as *const IconHandles);
+            let mut win_pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut win_pid);
+            if win_pid == data.pid {
+                if data.big != 0 {
+                    SetClassLongPtrW(hwnd, GCLP_HICON, data.big);
+                    SendMessageW(hwnd, WM_SETICON, ICON_BIG, data.big);
+                }
+                if data.small != 0 {
+                    SetClassLongPtrW(hwnd, GCLP_HICONSM, data.small);
+                    SendMessageW(hwnd, WM_SETICON, ICON_SMALL, data.small);
+                }
+            }
+            1
+        }
+
+        let h_inst = GetModuleHandleW(core::ptr::null());
+        let res_id_1 = 1usize as *const u16;
+        let h_big = LoadImageW(h_inst, res_id_1, IMAGE_ICON, 48, 48, LR_DEFAULTCOLOR | LR_SHARED);
+        let h_small = LoadImageW(h_inst, res_id_1, IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR | LR_SHARED);
+        if h_big.is_null() && h_small.is_null() {
+            return;
+        }
+
+        let handles = IconHandles {
+            pid: GetCurrentProcessId(),
+            big: h_big as isize,
+            small: h_small as isize,
+        };
+        EnumWindows(enum_proc, &handles as *const IconHandles as isize);
+    }
+}
+

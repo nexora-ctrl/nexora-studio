@@ -907,7 +907,7 @@ pub fn render_dialogs(ctx: &egui::Context, app: &mut NexoraApp) {
                                             ui.add_space(8.0);
 
                                             let updater_arc = app.updater.clone();
-                                            let (status, repo_url) = {
+                                            let (status, _repo_url) = {
                                                 // A poisoned mutex must not crash the dialog render.
                                                 let st = updater_arc
                                                     .lock()
@@ -949,7 +949,7 @@ pub fn render_dialogs(ctx: &egui::Context, app: &mut NexoraApp) {
                                                         }
                                                         ui.add_space(8.0);
                                                         ui.label(
-                                                            RichText::new("Click to check for the latest release available on GitHub.")
+                                                            RichText::new("Check if a newer version of NEXORA Studio is available.")
                                                                 .small()
                                                                 .color(p.text_muted),
                                                         );
@@ -958,8 +958,8 @@ pub fn render_dialogs(ctx: &egui::Context, app: &mut NexoraApp) {
                                                     crate::platform::updater::UpdateStatus::Checking => {
                                                         ui.spinner();
                                                         ui.add_space(8.0);
-                                                        ui.label(RichText::new("Connecting to GitHub server...").strong());
-                                                        ui.label(RichText::new("Checking release tags and repository...").small().color(p.text_secondary));
+                                                        ui.label(RichText::new("Checking for updates...").strong());
+                                                        ui.label(RichText::new("Verifying the latest available version...").small().color(p.text_secondary));
                                                     }
 
                                                     crate::platform::updater::UpdateStatus::UpToDate { version, check_time } => {
@@ -994,35 +994,22 @@ pub fn render_dialogs(ctx: &egui::Context, app: &mut NexoraApp) {
 
                                                         ui.add_space(14.0);
 
-                                                        // 2. Centered Action Buttons
-                                                        const BTN_GROUP_W: f32 = 135.0 + 10.0 + 135.0;
+                                                        // 2. Centered Action Button
                                                         ui.allocate_ui_with_layout(
-                                                            Vec2::new(BTN_GROUP_W, 32.0),
-                                                            egui::Layout::left_to_right(egui::Align::Center),
+                                                            Vec2::new(160.0, 32.0),
+                                                            egui::Layout::top_down(egui::Align::Center),
                                                             |ui| {
                                                                 let refresh_btn = egui::Button::new(
                                                                     RichText::new(format!("{}  Check Again", icons::REFRESH))
                                                                         .size(12.5),
                                                                 )
-                                                                .min_size(Vec2::new(135.0, 30.0));
+                                                                .min_size(Vec2::new(150.0, 30.0));
 
                                                                 if ui.add(refresh_btn).clicked() {
                                                                     crate::platform::updater::check_for_updates_async(
                                                                         app.updater.clone(),
                                                                         ui.ctx().clone(),
                                                                     );
-                                                                }
-
-                                                                ui.add_space(10.0);
-
-                                                                let github_btn = egui::Button::new(
-                                                                    RichText::new(format!("{}  Open GitHub", icons::BRAND_GITHUB))
-                                                                        .size(12.5),
-                                                                )
-                                                                .min_size(Vec2::new(135.0, 30.0));
-
-                                                                if ui.add(github_btn).clicked() {
-                                                                    ui.ctx().open_url(egui::OpenUrl::new_tab(&repo_url));
                                                                 }
                                                             },
                                                         );
@@ -1032,7 +1019,7 @@ pub fn render_dialogs(ctx: &egui::Context, app: &mut NexoraApp) {
                                                         current_version,
                                                         latest_version,
                                                         release_title,
-                                                        release_url,
+                                                        release_url: _,
                                                         download_url,
                                                         release_notes,
                                                         file_size_bytes,
@@ -1073,12 +1060,12 @@ pub fn render_dialogs(ctx: &egui::Context, app: &mut NexoraApp) {
                                                                         ui.horizontal(|ui| {
                                                                             if let Some(ref dl_url) = download_url {
                                                                                 let dl_btn = egui::Button::new(
-                                                                                    RichText::new(format!("{}  Auto-Update Now", icons::DOWNLOAD))
+                                                                                    RichText::new(format!("{}  Download & Install Update", icons::DOWNLOAD))
                                                                                         .strong()
                                                                                         .color(egui::Color32::WHITE),
                                                                                 )
                                                                                 .fill(p.meter_ok)
-                                                                                .min_size(Vec2::new(190.0, 32.0));
+                                                                                .min_size(Vec2::new(220.0, 34.0));
 
                                                                                 if ui.add(dl_btn).clicked() {
                                                                                     crate::platform::updater::start_download_async(
@@ -1089,15 +1076,6 @@ pub fn render_dialogs(ctx: &egui::Context, app: &mut NexoraApp) {
                                                                                         ui.ctx().clone(),
                                                                                     );
                                                                                 }
-                                                                            }
-
-                                                                            let gh_btn = egui::Button::new(
-                                                                                RichText::new(format!("{}  View on GitHub", icons::BRAND_GITHUB)),
-                                                                            )
-                                                                            .min_size(Vec2::new(130.0, 32.0));
-
-                                                                            if ui.add(gh_btn).clicked() {
-                                                                                ui.ctx().open_url(egui::OpenUrl::new_tab(&release_url));
                                                                             }
                                                                         });
                                                                     });
@@ -1112,44 +1090,110 @@ pub fn render_dialogs(ctx: &egui::Context, app: &mut NexoraApp) {
                                                         total_mb,
                                                     } => {
                                                         const CARD_W: f32 = 460.0;
+                                                        let pct = (progress * 100.0).clamp(0.0, 100.0);
                                                         ui.allocate_ui_with_layout(
                                                             Vec2::new(CARD_W, 0.0),
                                                             egui::Layout::top_down(egui::Align::Center),
                                                             |ui| {
                                                                 egui::Frame::new()
                                                                     .fill(p.bg_canvas_well)
-                                                                    .stroke(Stroke::new(1.0_f32, p.accent_primary))
-                                                                    .corner_radius(egui::CornerRadius::same(6))
-                                                                    .inner_margin(egui::Margin::symmetric(16, 14))
+                                                                    .stroke(Stroke::new(1.0_f32, p.accent_primary.gamma_multiply(0.55)))
+                                                                    .corner_radius(egui::CornerRadius::same(8))
+                                                                    .inner_margin(egui::Margin::symmetric(18, 16))
                                                                     .show(ui, |ui| {
-                                                                        ui.set_width(CARD_W - 32.0);
+                                                                        ui.set_width(CARD_W - 36.0);
                                                                         ui.horizontal(|ui| {
                                                                             ui.label(RichText::new(icons::CLOUD_DOWNLOAD).size(20.0).color(p.accent_primary));
                                                                             ui.add_space(6.0);
-                                                                            ui.label(RichText::new(format!("Downloading Update {}...", latest_version)).strong());
+                                                                            ui.label(
+                                                                                RichText::new(format!("Updating NEXORA Studio to {}", latest_version))
+                                                                                    .size(13.0)
+                                                                                    .strong()
+                                                                                    .color(p.text_primary),
+                                                                            );
+                                                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                                                egui::Frame::new()
+                                                                                    .fill(p.accent_primary.gamma_multiply(0.16))
+                                                                                    .corner_radius(egui::CornerRadius::same(4))
+                                                                                    .inner_margin(egui::Margin::symmetric(7, 2))
+                                                                                    .show(ui, |ui| {
+                                                                                        ui.label(
+                                                                                            RichText::new(format!("{:.0}%", pct))
+                                                                                                .size(11.5)
+                                                                                                .strong()
+                                                                                                .color(p.accent_primary),
+                                                                                        );
+                                                                                    });
+                                                                            });
                                                                         });
-                                                                        ui.add_space(8.0);
-                                                                        ui.add(egui::ProgressBar::new(progress).show_percentage().animate(true));
-                                                                        ui.add_space(6.0);
+
+                                                                        ui.add_space(12.0);
+
+                                                                        // Custom studio-grade progress bar with smooth fill and animated highlight
+                                                                        let bar_w = ui.available_width();
+                                                                        let (bar_rect, _) = ui.allocate_exact_size(
+                                                                            Vec2::new(bar_w, 10.0),
+                                                                            egui::Sense::hover(),
+                                                                        );
+                                                                        let painter = ui.painter();
+                                                                        let radius = egui::CornerRadius::same(5);
+                                                                        painter.rect_filled(
+                                                                            bar_rect,
+                                                                            radius,
+                                                                            p.bg_panel,
+                                                                        );
+                                                                        painter.rect_stroke(
+                                                                            bar_rect,
+                                                                            radius,
+                                                                            Stroke::new(1.0_f32, p.border_subtle),
+                                                                            egui::StrokeKind::Inside,
+                                                                        );
+                                                                        let fill_w = (bar_rect.width() * progress.clamp(0.02, 1.0)).max(10.0);
+                                                                        let fill_rect = egui::Rect::from_min_size(
+                                                                            bar_rect.min,
+                                                                            Vec2::new(fill_w, bar_rect.height()),
+                                                                        );
+                                                                        painter.rect_filled(fill_rect, radius, p.accent_primary);
+
+                                                                        // Subtle animated sheen across the active fill
+                                                                        let time = ui.input(|i| i.time);
+                                                                        let phase = ((time * 0.85) % 1.4) as f32 - 0.2;
+                                                                        let sheen_x = fill_rect.left() + fill_rect.width() * phase;
+                                                                        let sheen_w = 28.0_f32;
+                                                                        let sheen_rect = egui::Rect::from_min_size(
+                                                                            egui::pos2(sheen_x, fill_rect.top()),
+                                                                            Vec2::new(sheen_w, fill_rect.height()),
+                                                                        )
+                                                                        .intersect(fill_rect);
+                                                                        if sheen_rect.width() > 1.0 {
+                                                                            painter.rect_filled(
+                                                                                sheen_rect,
+                                                                                radius,
+                                                                                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 45),
+                                                                            );
+                                                                        }
+                                                                        ui.ctx().request_repaint();
+
+                                                                        ui.add_space(10.0);
                                                                         ui.horizontal(|ui| {
                                                                             ui.label(
-                                                                                RichText::new(format!("{:.1} MB / {:.1} MB ({:.0}%)", downloaded_mb, total_mb, progress * 100.0))
-                                                                                    .small()
+                                                                                RichText::new(format!("{:.1} MB of {:.1} MB", downloaded_mb, total_mb))
+                                                                                    .size(11.5)
                                                                                     .strong()
                                                                                     .color(p.text_primary),
                                                                             );
                                                                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                                                                 ui.label(
-                                                                                    RichText::new("Mengunduh dari GitHub CDN...")
-                                                                                        .small()
+                                                                                    RichText::new("Downloading update package...")
+                                                                                        .size(11.0)
                                                                                         .color(p.text_secondary),
                                                                                 );
                                                                             });
                                                                         });
                                                                         ui.add_space(4.0);
                                                                         ui.label(
-                                                                            RichText::new("Harap jangan menutup aplikasi selama proses unduhan berlangsung.")
-                                                                                .small()
+                                                                            RichText::new("Please keep NEXORA Studio open until the download completes.")
+                                                                                .size(10.5)
                                                                                 .color(p.text_muted),
                                                                         );
                                                                     });
@@ -1225,20 +1269,15 @@ pub fn render_dialogs(ctx: &egui::Context, app: &mut NexoraApp) {
                                                                     });
 
                                                                 ui.add_space(12.0);
-                                                                const BTN_GROUP_W: f32 = 145.0 + 10.0 + 155.0;
                                                                 ui.allocate_ui_with_layout(
-                                                                    Vec2::new(BTN_GROUP_W, 32.0),
-                                                                    egui::Layout::left_to_right(egui::Align::Center),
+                                                                    Vec2::new(160.0, 32.0),
+                                                                    egui::Layout::top_down(egui::Align::Center),
                                                                     |ui| {
-                                                                        if ui.add(egui::Button::new(format!("{}  Check Again", icons::REFRESH)).min_size(Vec2::new(145.0, 30.0))).clicked() {
+                                                                        if ui.add(egui::Button::new(format!("{}  Check Again", icons::REFRESH)).min_size(Vec2::new(150.0, 30.0))).clicked() {
                                                                             crate::platform::updater::check_for_updates_async(
                                                                                 app.updater.clone(),
                                                                                 ui.ctx().clone(),
                                                                             );
-                                                                        }
-                                                                        ui.add_space(10.0);
-                                                                        if ui.add(egui::Button::new(format!("{}  Open GitHub Manually", icons::BRAND_GITHUB)).min_size(Vec2::new(155.0, 30.0))).clicked() {
-                                                                            ui.ctx().open_url(egui::OpenUrl::new_tab(&repo_url));
                                                                         }
                                                                     },
                                                                 );
