@@ -599,6 +599,90 @@ fn collect_sorted_slide_files(dir: &std::path::Path) -> Vec<String> {
     files.into_iter().map(|p| p.to_string_lossy().to_string()).collect()
 }
 
+/// Shared A/V synchronization clock registry for media file playback.
+///
+/// When a media file is live in Program, WASAPI audio acts as the master clock so video
+/// frames stay locked to what the listener actually hears. When no audio is active (e.g.
+/// Preview-only or video-only files), video falls back to its own monotonic wall-clock.
+pub mod media_clock {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    #[derive(Debug, Clone, Copy)]
+    pub struct MediaClockSnapshot {
+        pub restart_nonce: u64,
+        pub loop_gen: u64,
+        pub audio_pts_sec: f64,
+        pub updated_at: Instant,
+        pub is_playing: bool,
+        pub audio_started: bool,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct MediaClockEntry {
+        audio: Option<MediaClockSnapshot>,
+        video_pts_sec: f64,
+        video_restart_nonce: u64,
+    }
+
+    fn registry() -> &'static Mutex<HashMap<String, MediaClockEntry>> {
+        static REGISTRY: OnceLock<Mutex<HashMap<String, MediaClockEntry>>> = OnceLock::new();
+        REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub fn publish_audio(file_path: &str, snap: MediaClockSnapshot) {
+        if let Ok(mut map) = registry().lock() {
+            let entry = map.entry(file_path.to_string()).or_insert(MediaClockEntry {
+                audio: None,
+                video_pts_sec: 0.0,
+                video_restart_nonce: snap.restart_nonce,
+            });
+            entry.audio = Some(snap);
+        }
+    }
+
+    pub fn clear_audio(file_path: &str) {
+        if let Ok(mut map) = registry().lock() {
+            if let Some(entry) = map.get_mut(file_path) {
+                entry.audio = None;
+            }
+        }
+    }
+
+    pub fn get_audio(file_path: &str, restart_nonce: u64) -> Option<MediaClockSnapshot> {
+        let map = registry().lock().ok()?;
+        let snap = map.get(file_path)?.audio?;
+        if snap.restart_nonce == restart_nonce {
+            Some(snap)
+        } else {
+            None
+        }
+    }
+
+    pub fn publish_video_pts(file_path: &str, restart_nonce: u64, pts_sec: f64) {
+        if let Ok(mut map) = registry().lock() {
+            let entry = map.entry(file_path.to_string()).or_insert(MediaClockEntry {
+                audio: None,
+                video_pts_sec: pts_sec,
+                video_restart_nonce: restart_nonce,
+            });
+            entry.video_pts_sec = pts_sec;
+            entry.video_restart_nonce = restart_nonce;
+        }
+    }
+
+    pub fn get_video_pts(file_path: &str, restart_nonce: u64) -> Option<f64> {
+        let map = registry().lock().ok()?;
+        let entry = map.get(file_path)?;
+        if entry.video_restart_nonce == restart_nonce {
+            Some(entry.video_pts_sec)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActiveMediaAudioSpec {
     pub id_key: String,
@@ -658,12 +742,12 @@ impl MediaAudioEngine {
 
 #[cfg(target_os = "windows")]
 mod win32_media_audio {
-    use super::{ActiveMediaAudioSpec, SharedMediaAudioState};
+    use super::{media_clock, ActiveMediaAudioSpec, SharedMediaAudioState};
     use std::collections::{HashMap, VecDeque};
     use std::path::Path;
     use std::sync::{Arc, Mutex};
     use std::thread;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     use windows::Win32::Media::Audio::*;
     use windows::Win32::Media::MediaFoundation::*;
     use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
@@ -673,6 +757,7 @@ mod win32_media_audio {
     struct WasapiMediaAudioSession {
         file_path: String,
         restart_nonce: u64,
+        loop_gen: u64,
         reader: IMFSourceReader,
         audio_client: IAudioClient,
         render_client: IAudioRenderClient,
@@ -685,6 +770,10 @@ mod win32_media_audio {
         dst_bits: u16,
         pending_frames: VecDeque<(f32, f32)>,
         resample_accum: f64,
+        first_audio_pts_sec: Option<f64>,
+        total_frames_written: u64,
+        played_any_audio: bool,
+        eof_reached: bool,
         ended: bool,
         is_started: bool,
     }
@@ -719,7 +808,7 @@ mod win32_media_audio {
                 let init_res = audio_client.Initialize(
                     AUDCLNT_SHAREMODE_SHARED,
                     0,
-                    2_000_000, // 200ms buffer
+                    1_000_000, // 100ms buffer for tight A/V sync without underruns
                     0,
                     mix_fmt_ptr,
                     None,
@@ -783,9 +872,20 @@ mod win32_media_audio {
                     }
                 }
 
+                // If the video was already playing in Preview without restart_on_activate,
+                // seek the audio reader to match the video's current position.
+                if let Some(v_pts) = media_clock::get_video_pts(file_path, restart_nonce) {
+                    if v_pts > 0.15 {
+                        let pts_100ns = (v_pts * 10_000_000.0) as i64;
+                        let prop = PROPVARIANT::from(pts_100ns);
+                        let _ = reader.SetCurrentPosition(&windows::core::GUID::zeroed(), &prop);
+                    }
+                }
+
                 Some(Self {
                     file_path: file_path.to_string(),
                     restart_nonce,
+                    loop_gen: 0,
                     reader,
                     audio_client,
                     render_client,
@@ -798,23 +898,63 @@ mod win32_media_audio {
                     dst_bits,
                     pending_frames: VecDeque::with_capacity(16384),
                     resample_accum: 0.0,
+                    first_audio_pts_sec: None,
+                    total_frames_written: 0,
+                    played_any_audio: false,
+                    eof_reached: false,
                     ended: false,
                     is_started: false,
                 })
             }
         }
 
+        fn current_audio_pts(&mut self) -> f64 {
+            unsafe {
+                let padding = self.audio_client.GetCurrentPadding().unwrap_or(0) as u64;
+                let played_frames = self.total_frames_written.saturating_sub(padding);
+                if played_frames > 0 {
+                    self.played_any_audio = true;
+                }
+                let base_pts = self.first_audio_pts_sec.unwrap_or(0.0);
+                base_pts + (played_frames as f64 / self.dst_sample_rate as f64)
+            }
+        }
+
+        fn publish_clock(&mut self, is_playing: bool) {
+            let pts = self.current_audio_pts();
+            media_clock::publish_audio(
+                &self.file_path,
+                media_clock::MediaClockSnapshot {
+                    restart_nonce: self.restart_nonce,
+                    loop_gen: self.loop_gen,
+                    audio_pts_sec: pts,
+                    updated_at: Instant::now(),
+                    is_playing,
+                    audio_started: self.played_any_audio,
+                },
+            );
+        }
+
         fn seek_to_start(&mut self) -> bool {
             unsafe {
-                let mut prop: PROPVARIANT = std::mem::zeroed();
-                *(&mut prop as *mut _ as *mut u16) = 20u16; // VT_I8 = 0
+                if self.is_started {
+                    let _ = self.audio_client.Stop();
+                    self.is_started = false;
+                }
+                let _ = self.audio_client.Reset();
+                let prop = PROPVARIANT::from(0i64);
                 if self
                     .reader
                     .SetCurrentPosition(&windows::core::GUID::zeroed(), &prop)
                     .is_ok()
                 {
+                    self.eof_reached = false;
                     self.ended = false;
                     self.pending_frames.clear();
+                    self.resample_accum = 0.0;
+                    self.first_audio_pts_sec = None;
+                    self.total_frames_written = 0;
+                    self.played_any_audio = false;
                     return true;
                 }
                 false
@@ -825,6 +965,7 @@ mod win32_media_audio {
             unsafe {
                 if self.restart_nonce != spec.restart_nonce {
                     self.restart_nonce = spec.restart_nonce;
+                    self.loop_gen = 0;
                     let _ = self.seek_to_start();
                 }
 
@@ -833,25 +974,36 @@ mod win32_media_audio {
                         let _ = self.audio_client.Stop();
                         self.is_started = false;
                     }
+                    self.publish_clock(false);
                     return;
-                }
-
-                if !self.is_started {
-                    if self.audio_client.Start().is_ok() {
-                        self.is_started = true;
-                    }
                 }
 
                 let padding = self.audio_client.GetCurrentPadding().unwrap_or(0);
-                let avail_frames = self.buffer_frame_count.saturating_sub(padding) as usize;
-                if avail_frames == 0 {
-                    return;
+                if self.eof_reached {
+                    if spec.loop_playback {
+                        // Wait until the tail of the current loop has finished playing before seeking.
+                        let tail_threshold = (self.dst_sample_rate / 100).max(128);
+                        if self.pending_frames.is_empty() && padding <= tail_threshold {
+                            if self.seek_to_start() {
+                                self.loop_gen = self.loop_gen.wrapping_add(1);
+                            }
+                        }
+                    } else if self.pending_frames.is_empty() && padding == 0 {
+                        self.ended = true;
+                    }
                 }
 
+                let avail_frames = self.buffer_frame_count.saturating_sub(padding) as usize;
                 let mut safety = 0;
-                while self.pending_frames.len() < avail_frames && !self.ended && safety < 8 {
+                while avail_frames > 0
+                    && self.pending_frames.len() < avail_frames
+                    && !self.eof_reached
+                    && !self.ended
+                    && safety < 12
+                {
                     safety += 1;
                     let mut flags = 0u32;
+                    let mut ll_timestamp = 0i64;
                     let mut sample: Option<IMFSample> = None;
                     if self
                         .reader
@@ -860,18 +1012,17 @@ mod win32_media_audio {
                             0,
                             None,
                             Some(&mut flags),
-                            None,
+                            Some(&mut ll_timestamp),
                             Some(&mut sample),
                         )
                         .is_ok()
                     {
                         if (flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)) != 0 {
-                            if spec.loop_playback && self.seek_to_start() {
-                                continue;
-                            } else {
+                            self.eof_reached = true;
+                            if !spec.loop_playback && self.pending_frames.is_empty() {
                                 self.ended = true;
-                                break;
                             }
+                            break;
                         }
                         if (flags & (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32)) != 0 {
                             if let Ok(cur_mt) = self
@@ -891,6 +1042,9 @@ mod win32_media_audio {
                         }
 
                         if let Some(s) = sample {
+                            if self.first_audio_pts_sec.is_none() {
+                                self.first_audio_pts_sec = Some(ll_timestamp as f64 / 10_000_000.0);
+                            }
                             if let Ok(buf) = s.ConvertToContiguousBuffer() {
                                 let mut ptr: *mut u8 = std::ptr::null_mut();
                                 let mut len = 0u32;
@@ -906,11 +1060,18 @@ mod win32_media_audio {
                                             );
                                             let src_frames = total_i16 / self.src_channels;
                                             while (self.resample_accum as usize) < src_frames {
-                                                let idx =
-                                                    (self.resample_accum as usize) * self.src_channels;
-                                                let l = pcm[idx] as f32 / 32768.0;
+                                                let i0 = self.resample_accum as usize;
+                                                let frac = (self.resample_accum - i0 as f64) as f32;
+                                                let i1 = (i0 + 1).min(src_frames - 1);
+                                                let base0 = i0 * self.src_channels;
+                                                let base1 = i1 * self.src_channels;
+                                                let l0 = pcm[base0] as f32 / 32768.0;
+                                                let l1 = pcm[base1] as f32 / 32768.0;
+                                                let l = l0 + (l1 - l0) * frac;
                                                 let r = if self.src_channels > 1 {
-                                                    pcm[idx + 1] as f32 / 32768.0
+                                                    let r0 = pcm[base0 + 1] as f32 / 32768.0;
+                                                    let r1 = pcm[base1 + 1] as f32 / 32768.0;
+                                                    r0 + (r1 - r0) * frac
                                                 } else {
                                                     l
                                                 };
@@ -929,11 +1090,15 @@ mod win32_media_audio {
                                             );
                                             let src_frames = total_f32 / self.src_channels;
                                             while (self.resample_accum as usize) < src_frames {
-                                                let idx =
-                                                    (self.resample_accum as usize) * self.src_channels;
-                                                let l = flt[idx];
+                                                let i0 = self.resample_accum as usize;
+                                                let frac = (self.resample_accum - i0 as f64) as f32;
+                                                let i1 = (i0 + 1).min(src_frames - 1);
+                                                let base0 = i0 * self.src_channels;
+                                                let base1 = i1 * self.src_channels;
+                                                let l = flt[base0] + (flt[base1] - flt[base0]) * frac;
                                                 let r = if self.src_channels > 1 {
-                                                    flt[idx + 1]
+                                                    flt[base0 + 1]
+                                                        + (flt[base1 + 1] - flt[base0 + 1]) * frac
                                                 } else {
                                                     l
                                                 };
@@ -1002,15 +1167,28 @@ mod win32_media_audio {
                                 }
                             }
                         }
-                        let _ = self.render_client.ReleaseBuffer(frames_to_write as u32, 0);
+                        if self.render_client.ReleaseBuffer(frames_to_write as u32, 0).is_ok() {
+                            self.total_frames_written += frames_to_write as u64;
+                        }
                     }
                 }
+
+                // Start WASAPI only after pre-filling the first audio buffer so video and audio
+                // begin advancing from the exact same instant.
+                if !self.is_started && self.total_frames_written > 0 {
+                    if self.audio_client.Start().is_ok() {
+                        self.is_started = true;
+                    }
+                }
+
+                self.publish_clock(true);
             }
         }
     }
 
     impl Drop for WasapiMediaAudioSession {
         fn drop(&mut self) {
+            media_clock::clear_audio(&self.file_path);
             unsafe {
                 if self.is_started {
                     let _ = self.audio_client.Stop();

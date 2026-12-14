@@ -832,6 +832,16 @@ fn media_worker_loop(shared: Arc<Mutex<SharedCaptureData>>) {
             continue;
         }
 
+        let has_playing_media = requests.iter().any(|r| {
+            matches!(
+                r,
+                CaptureRequestTarget::MediaFile {
+                    is_playing: true,
+                    ..
+                }
+            )
+        });
+
         #[cfg(target_os = "windows")]
         for req in requests {
             let key = req.cache_key();
@@ -876,11 +886,17 @@ fn media_worker_loop(shared: Arc<Mutex<SharedCaptureData>>) {
         }
 
         let elapsed = start.elapsed();
-        let budget = Duration::from_millis(16);
+        // Use a 4ms tick when video media is actively playing so PTS pacing (30/60fps)
+        // stays tight without 16ms quantization jitter.
+        let budget = if has_playing_media {
+            Duration::from_millis(4)
+        } else {
+            Duration::from_millis(16)
+        };
         if elapsed < budget {
             thread::sleep(budget - elapsed);
         } else {
-            thread::sleep(Duration::from_millis(2));
+            thread::sleep(Duration::from_millis(1));
         }
     }
 }
@@ -2210,7 +2226,9 @@ mod win32_capture {
     }
 
     pub struct MfMediaFileSession {
+        pub file_path: String,
         pub restart_nonce: u64,
+        pub loop_gen: u64,
         pub use_hardware_decoding: bool,
         pub gpu_index: u32,
         reader: windows::Win32::Media::MediaFoundation::IMFSourceReader,
@@ -2223,8 +2241,11 @@ mod win32_capture {
         is_nv12: bool,
         is_yuy2: bool,
         ended: bool,
-        frame_interval: std::time::Duration,
-        last_frame_instant: Option<std::time::Instant>,
+        waiting_for_audio_loop: bool,
+        pending_sample: Option<(f64, windows::Win32::Media::MediaFoundation::IMFSample)>,
+        wall_clock_base_pts: f64,
+        wall_clock_origin: Option<std::time::Instant>,
+        was_playing: bool,
     }
 
     impl MfMediaFileSession {
@@ -2307,7 +2328,6 @@ mod win32_capture {
 
                 let mut width = 640usize;
                 let mut height = 360usize;
-                let mut frame_interval = std::time::Duration::from_millis(33);
                 let mut pitch = width;
                 let mut crop = FrameCrop::full(width, height);
 
@@ -2325,19 +2345,12 @@ mod win32_capture {
                     let (p, c) = read_frame_geometry(&cur_mt, width, height);
                     pitch = p;
                     crop = c;
-                    if let Ok(rate_packed) = cur_mt.GetUINT64(&MF_MT_FRAME_RATE) {
-                        let num = (rate_packed >> 32) as u64;
-                        let den = (rate_packed & 0xFFFF_FFFF) as u64;
-                        if num > 0 && den > 0 {
-                            let fps = (num as f64 / den as f64).clamp(15.0, 36.0);
-                            frame_interval =
-                                std::time::Duration::from_secs_f64(1.0 / fps);
-                        }
-                    }
                 }
 
                 Some(Self {
+                    file_path: file_path.to_string(),
                     restart_nonce,
+                    loop_gen: 0,
                     use_hardware_decoding,
                     gpu_index,
                     reader,
@@ -2348,48 +2361,97 @@ mod win32_capture {
                     is_nv12,
                     is_yuy2,
                     ended: false,
-                    frame_interval,
-                    last_frame_instant: None,
+                    waiting_for_audio_loop: false,
+                    pending_sample: None,
+                    wall_clock_base_pts: 0.0,
+                    wall_clock_origin: None,
+                    was_playing: false,
                 })
+            }
+        }
+
+        pub fn set_playing(&mut self, is_playing: bool) {
+            if !is_playing {
+                if self.was_playing {
+                    self.wall_clock_base_pts = self.current_wall_pts();
+                    self.wall_clock_origin = None;
+                    self.was_playing = false;
+                }
+            } else if !self.was_playing {
+                self.was_playing = true;
+                self.wall_clock_origin = Some(std::time::Instant::now());
+            }
+        }
+
+        fn current_wall_pts(&self) -> f64 {
+            if let Some(orig) = self.wall_clock_origin {
+                self.wall_clock_base_pts + orig.elapsed().as_secs_f64()
+            } else {
+                self.wall_clock_base_pts
+            }
+        }
+
+        fn target_pts(&mut self, is_playing: bool) -> Option<f64> {
+            self.set_playing(is_playing);
+            if !is_playing {
+                return None;
+            }
+            if let Some(audio_snap) =
+                crate::platform::media_clock::get_audio(&self.file_path, self.restart_nonce)
+            {
+                if !audio_snap.is_playing {
+                    return None;
+                }
+                let live_audio_pts = if audio_snap.audio_started {
+                    audio_snap.audio_pts_sec
+                        + audio_snap.updated_at.elapsed().as_secs_f64().min(0.05)
+                } else {
+                    audio_snap.audio_pts_sec
+                };
+                self.wall_clock_base_pts = live_audio_pts;
+                self.wall_clock_origin = Some(std::time::Instant::now());
+                Some(live_audio_pts)
+            } else {
+                Some(self.current_wall_pts())
             }
         }
 
         pub fn seek_to_start(&mut self) -> bool {
             use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
             unsafe {
-                let mut prop: PROPVARIANT = std::mem::zeroed();
-                // VT_I8 = 20, value = 0 (100-ns units -> 00:00.000)
-                *(&mut prop as *mut _ as *mut u16) = 20u16;
+                let prop = PROPVARIANT::from(0i64);
                 if self
                     .reader
                     .SetCurrentPosition(&windows::core::GUID::zeroed(), &prop)
                     .is_ok()
                 {
                     self.ended = false;
-                    self.last_frame_instant = None;
+                    self.waiting_for_audio_loop = false;
+                    self.pending_sample = None;
+                    self.wall_clock_base_pts = 0.0;
+                    self.wall_clock_origin = if self.was_playing {
+                        Some(std::time::Instant::now())
+                    } else {
+                        None
+                    };
+                    crate::platform::media_clock::publish_video_pts(
+                        &self.file_path,
+                        self.restart_nonce,
+                        0.0,
+                    );
                     return true;
                 }
                 false
             }
         }
 
-        pub fn read_next_frame(
+        fn pull_next_sample(
             &mut self,
-            max_out_w: usize,
-            max_out_h: usize,
-        ) -> Option<(usize, usize, Vec<u8>)> {
+        ) -> Option<(f64, windows::Win32::Media::MediaFoundation::IMFSample)> {
             use windows::Win32::Media::MediaFoundation::*;
-            if self.ended {
-                return None;
-            }
-            if let Some(last_t) = self.last_frame_instant {
-                if last_t.elapsed() < self.frame_interval {
-                    return None;
-                }
-            }
-
             unsafe {
                 let mut flags = 0u32;
+                let mut ll_timestamp = 0i64;
                 let mut sample: Option<IMFSample> = None;
                 if self
                     .reader
@@ -2398,7 +2460,7 @@ mod win32_capture {
                         0,
                         None,
                         Some(&mut flags),
-                        None,
+                        Some(&mut ll_timestamp),
                         Some(&mut sample),
                     )
                     .is_ok()
@@ -2425,67 +2487,163 @@ mod win32_capture {
                             self.crop = c;
                         }
                     }
-                    if let Some(s) = sample {
-                        if let Ok(buf) = s.ConvertToContiguousBuffer() {
-                            let mut ptr: *mut u8 = std::ptr::null_mut();
-                            let mut len = 0u32;
-                            if buf.Lock(&mut ptr, None, Some(&mut len)).is_ok() {
-                                let slice = std::slice::from_raw_parts(ptr, len as usize);
-                                // Size the output from the *visible* picture, not the padded
-                                // surface, so the decoder's zero-filled rows never reach the GPU.
-                                let crop = self.crop.clamp_to(self.width, self.height);
-                                let pitch = self.pitch.max(self.width);
-                                let dst_w = crop.w.min(max_out_w.max(320));
-                                let dst_h = crop.h.min(max_out_h.max(180));
-                                let mut rgba = vec![0u8; dst_w * dst_h * 4];
+                    sample.map(|s| (ll_timestamp as f64 / 10_000_000.0, s))
+                } else {
+                    None
+                }
+            }
+        }
 
-                                if self.is_nv12 && slice.len() >= pitch * self.height * 3 / 2 {
-                                    nv12_to_rgba_scaled(
-                                        slice,
-                                        self.width,
-                                        self.height,
-                                        pitch,
-                                        crop,
-                                        dst_w,
-                                        dst_h,
-                                        &mut rgba,
-                                    );
-                                } else if self.is_yuy2 && slice.len() >= pitch * self.height * 2 {
-                                    yuy2_to_rgba_scaled(
-                                        slice,
-                                        self.width,
-                                        self.height,
-                                        pitch,
-                                        crop,
-                                        dst_w,
-                                        dst_h,
-                                        &mut rgba,
-                                    );
-                                } else if slice.len() >= self.width * self.height * 4 {
-                                    for dy in 0..dst_h {
-                                        let sy = crop.y + (dy * crop.h) / dst_h;
-                                        let in_row = sy * self.width * 4;
-                                        let out_row = dy * dst_w * 4;
-                                        for dx in 0..dst_w {
-                                            let sx = crop.x + (dx * crop.w) / dst_w;
-                                            let in_idx = in_row + sx * 4;
-                                            let out_idx = out_row + dx * 4;
-                                            rgba[out_idx] = slice[in_idx + 2];
-                                            rgba[out_idx + 1] = slice[in_idx + 1];
-                                            rgba[out_idx + 2] = slice[in_idx];
-                                            rgba[out_idx + 3] = 255;
-                                        }
-                                    }
-                                }
-                                let _ = buf.Unlock();
-                                self.last_frame_instant = Some(std::time::Instant::now());
-                                return Some((dst_w, dst_h, rgba));
+        fn decode_sample_to_rgba(
+            &self,
+            sample: &windows::Win32::Media::MediaFoundation::IMFSample,
+            max_out_w: usize,
+            max_out_h: usize,
+        ) -> Option<(usize, usize, Vec<u8>)> {
+            unsafe {
+                let buf = sample.ConvertToContiguousBuffer().ok()?;
+                let mut ptr: *mut u8 = std::ptr::null_mut();
+                let mut len = 0u32;
+                if buf.Lock(&mut ptr, None, Some(&mut len)).is_ok() {
+                    let slice = std::slice::from_raw_parts(ptr, len as usize);
+                    // Size the output from the *visible* picture, not the padded
+                    // surface, so the decoder's zero-filled rows never reach the GPU.
+                    let crop = self.crop.clamp_to(self.width, self.height);
+                    let pitch = self.pitch.max(self.width);
+                    let dst_w = crop.w.min(max_out_w.max(320));
+                    let dst_h = crop.h.min(max_out_h.max(180));
+                    let mut rgba = vec![0u8; dst_w * dst_h * 4];
+
+                    if self.is_nv12 && slice.len() >= pitch * self.height * 3 / 2 {
+                        nv12_to_rgba_scaled(
+                            slice,
+                            self.width,
+                            self.height,
+                            pitch,
+                            crop,
+                            dst_w,
+                            dst_h,
+                            &mut rgba,
+                        );
+                    } else if self.is_yuy2 && slice.len() >= pitch * self.height * 2 {
+                        yuy2_to_rgba_scaled(
+                            slice,
+                            self.width,
+                            self.height,
+                            pitch,
+                            crop,
+                            dst_w,
+                            dst_h,
+                            &mut rgba,
+                        );
+                    } else if slice.len() >= self.width * self.height * 4 {
+                        for dy in 0..dst_h {
+                            let sy = crop.y + (dy * crop.h) / dst_h;
+                            let in_row = sy * self.width * 4;
+                            let out_row = dy * dst_w * 4;
+                            for dx in 0..dst_w {
+                                let sx = crop.x + (dx * crop.w) / dst_w;
+                                let in_idx = in_row + sx * 4;
+                                let out_idx = out_row + dx * 4;
+                                rgba[out_idx] = slice[in_idx + 2];
+                                rgba[out_idx + 1] = slice[in_idx + 1];
+                                rgba[out_idx + 2] = slice[in_idx];
+                                rgba[out_idx + 3] = 255;
                             }
                         }
                     }
+                    let _ = buf.Unlock();
+                    return Some((dst_w, dst_h, rgba));
                 }
                 None
             }
+        }
+
+        pub fn read_next_frame(
+            &mut self,
+            max_out_w: usize,
+            max_out_h: usize,
+            loop_playback: bool,
+            is_playing: bool,
+        ) -> Option<(usize, usize, Vec<u8>)> {
+            let target_pts = self.target_pts(is_playing)?;
+
+            if self.waiting_for_audio_loop {
+                if let Some(audio_snap) =
+                    crate::platform::media_clock::get_audio(&self.file_path, self.restart_nonce)
+                {
+                    if audio_snap.loop_gen != self.loop_gen {
+                        self.loop_gen = audio_snap.loop_gen;
+                        self.waiting_for_audio_loop = false;
+                        let _ = self.seek_to_start();
+                    } else {
+                        return None;
+                    }
+                } else {
+                    self.waiting_for_audio_loop = false;
+                    let _ = self.seek_to_start();
+                }
+            }
+
+            if self.ended {
+                return None;
+            }
+
+            if self.pending_sample.is_none() {
+                self.pending_sample = self.pull_next_sample();
+            }
+
+            if self.ended && loop_playback {
+                if crate::platform::media_clock::get_audio(&self.file_path, self.restart_nonce)
+                    .is_some()
+                {
+                    self.waiting_for_audio_loop = true;
+                    self.ended = false;
+                    return None;
+                } else if self.seek_to_start() {
+                    self.pending_sample = self.pull_next_sample();
+                }
+            }
+
+            let sample_pts = self.pending_sample.as_ref().map(|(pts, _)| *pts)?;
+            if sample_pts > target_pts + 0.002 {
+                // Frame is in the future relative to the master clock; hold previous frame.
+                return None;
+            }
+
+            // Frame is due. If video has fallen behind (> 40ms), drop intermediate samples
+            // without converting pixels so it catches up to the audio clock immediately.
+            let mut chosen = self.pending_sample.take();
+            let mut drops = 0u8;
+            while let Some((pts, _)) = &chosen {
+                if target_pts - *pts > 0.040 && drops < 6 {
+                    if let Some(next) = self.pull_next_sample() {
+                        if next.0 <= target_pts + 0.002 {
+                            chosen = Some(next);
+                            drops += 1;
+                            continue;
+                        } else {
+                            self.pending_sample = Some(next);
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+
+            if let Some((pts, sample)) = chosen {
+                crate::platform::media_clock::publish_video_pts(
+                    &self.file_path,
+                    self.restart_nonce,
+                    pts,
+                );
+                return self.decode_sample_to_rgba(&sample, max_out_w, max_out_h);
+            }
+
+            None
         }
 
     }
@@ -2519,6 +2677,15 @@ mod win32_capture {
             return None;
         }
         if !is_playing {
+            MEDIA_SESSIONS.with(|cell| {
+                if let Some(sess) = cell.borrow_mut().get_mut(file_path) {
+                    if sess.restart_nonce != restart_nonce {
+                        sess.restart_nonce = restart_nonce;
+                        let _ = sess.seek_to_start();
+                    }
+                    sess.set_playing(false);
+                }
+            });
             return None;
         }
 
@@ -2565,23 +2732,7 @@ mod win32_capture {
             }
 
             if let Some(sess) = map.get_mut(file_path) {
-                let frame = sess.read_next_frame(max_decode_width, max_decode_height);
-                if frame.is_none() && sess.ended && loop_playback {
-                    if sess.seek_to_start() {
-                        return sess.read_next_frame(max_decode_width, max_decode_height);
-                    } else if let Some(mut reopened) = MfMediaFileSession::open(
-                        file_path,
-                        restart_nonce,
-                        use_hardware_decoding,
-                        gpu_index,
-                    ) {
-                        let looped_frame =
-                            reopened.read_next_frame(max_decode_width, max_decode_height);
-                        *sess = reopened;
-                        return looped_frame;
-                    }
-                }
-                frame
+                sess.read_next_frame(max_decode_width, max_decode_height, loop_playback, is_playing)
             } else {
                 None
             }
